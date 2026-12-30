@@ -1,0 +1,23 @@
+{
+  "commit": "ff8509da1c4ec1d78ab89aecc52f7c9a58b9dabd",
+  "files": {
+    "dsp/synth.c": "36bfcd4be48ce56ea5f550cf330ab6f7ef3600f617e27d8159b8f9b82b234a85",
+    "dsp/synth.h": "aadd7bf9c6532c2a32cfd3e523b7911beba2d7497e6411424c045addc26540cb",
+    "dsp/bongsynth_voice.h": "03ae9fdea16ff98570c4b11bebfd8edbb1f8a2989bf7325b8349c7ba8f459bd3",
+    "dsp/gm_ram.h": "da4796f72f234855592c457063b91f63c29b59d877a81d15395edc57723e55e7",
+    "dsp/fastmath.h": "d8e129b05237cfd659a3aeb645db3366366df134935418019b8eb09d1b140b95",
+    "dsp/synth_expansion.inc": "638c3ccc26cde93dec44d08613bc79b6ea08b6380923a9e16018cbde5b801077",
+    "dsp/synth_levels.inc": "b7219642fb9b130223256eca7e46d5ef2fde82640ed8b03e6c27916e778b322d",
+    "dsp/preset_bank_dub.inc": "66eca603d1658750b5e201dc6bd70cf1db620bd2c21fdd17922a7c861d198d20",
+    "dsp/preset_bank_electro.inc": "9e9d6b2acb138b3884439a975dc585a4c1b6f5a7e9f6128c89e3714f791cbce5",
+    "dsp/preset_bank_house.inc": "1c18e28da4592fcf470f73474da365aa32c61fcbae4a8eb1f58186808bbc713e",
+    "dsp/preset_bank_warehouse.inc": "35e458c017a5f976f8fcabc2448edf75b3130d72f05b8b3c3d690ba7e71f2335",
+    "dsp/preset_table.inc": "efa1e400ff8d30ccb6b7bc0cb7be395ffe1eb52d84aa987d8d619d420fc97937",
+    "dsp/preset_legacy.inc": "f134229ed5a01c1e792476171b2723c9a475731bfaad9f2da64e2b9f1b406068",
+    "dsp/preset_color.h": "38c0750501cedc019af66e0b4152a1cfd7c6eca0527cf1bb474fb10e84e4cbde",
+    "tools/gen_bongsynth_tables.py": "820fcaec88273d95b5a2f44d39400b670a322ec3032da9eded9558e738a6e0a7",
+    "tools/gen_bongsynth_waves.py": "f295b22f62741749db4646c7aad51c50aca20dd2651e5cbfc9cbbffd308fe778",
+    "tools/make_presets.py": "bad9dbb897fe64a00886694518538abb67de9793d2fe15151d5c50aeb8c545ab"
+  },
+  "latest_synth_change": "aac0bbd0214e1eeb0c09b501f9df88079c712854"
+}

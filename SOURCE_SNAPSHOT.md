@@ -1,5 +1,5 @@
-# Source snapshot and release provenance
+# Public source snapshot and release provenance
 
-This is a fresh publication of the current v0.2.5 source tree under BongCult. The portable compiler inputs, checked-in WebAssembly artifact, upstream references, licenses and notices are preserved. Public repository and source-distribution links were updated for the BongCult namespace.
+BongSynth v0.3.1 source is imported from the corresponding-source archive already published at https://tools.bongcult.com/downloads/bongsynth-v0.3.1-source.zip. The included WebAssembly is byte-for-byte the runtime served by the versioned v0.3.1 browser page. All 17 firmware-engine input hashes match this archive and the recorded GhettoMachine source reference. The archive's original attribution, licenses, build scripts, historical firmware commit identifiers and dependency notices are retained.
 
-The matching v0.2.5 tag in this snapshot is a new pointer to this source publication, not an imported historical tag object or rewritten commit history. See README for local build and verification instructions.
+This publication pointer does not claim a fresh compiler build. The original workflow specifies Emscripten 7.0.0 and the exact compiler SDK pin. The source-distribution link on the live site remains the working same-origin archive. For packaged browser artifacts, the build workflow rewrites that actual archive link to the bundled source.zip. The public source archive and original matching WASM are retained, not replaced by an older v0.2.5 binary.

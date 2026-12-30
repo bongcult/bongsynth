@@ -1,3 +1,4 @@
+import {BANKS,CATALOG,resolveBase} from "./catalog.mjs";
 import {signalStages,flowStages,soundPageOrder,soundPageIndex,scopeDestination,soundPageStage} from "./signal-flow.mjs";
 import {deskPosition} from "./desk-status.mjs";
 import {boot,apply} from "./engine.js";
@@ -12,8 +13,9 @@ const send=(kind,value={})=>port?.postMessage({kind,...value});
 const utf8=new TextDecoder();
 const str=p=>{if(!p)return "";const v=new Uint8Array(x.memory.buffer);let e=p;while(e<v.length&&v[e]!==0)e++;return utf8.decode(v.subarray(p,e));};
 const SF_ENUM=1;
-const BANKS=[[0,24,"GHETTOMACHINE 0.2"],[24,45,"MOTOR CITY"],[45,66,"HOUSE"],[66,87,"ELECTRO"],[87,108,"WAREHOUSE"],[108,129,"DUB"]];
-const bankOf=i=>BANKS.findIndex(([a,b])=>i>=a&&i<b);
+const bankOf=i=>Math.max(0,BANKS.findIndex(([a,b])=>i>=a&&i<b));
+const factoryNames=()=>Array.from({length:x.gs_presets()},(_,i)=>str(x.gs_preset_name(i)));
+const legacyNames=()=>Array.from({length:x.gs_legacy_preset_count()},(_,i)=>str(x.gs_legacy_preset_name(i)));
 const NOTE=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
 const noteName=n=>NOTE[n%12]+(Math.floor(n/12)-1);
 const SLOT0=46,AMP=[18,19,20,21],FENV=[22,23,24,25],MENV=[38,39,40,41];
@@ -27,7 +29,7 @@ const PHRASES={
   "SLIDE RIDE":[[36,5],[39,5],[43,1],[36,0],[46,5],[43,5],[39,1],[36,0],[36,5],[41,5],[44,1],[36,0],[48,7],[46,5],[43,1],[39,0]],
   "STAB CHORDS":[[48,3],[48,0],[48,0],[48,1],[48,0],[48,0],[48,1],[48,0],[48,0],[48,0],[51,3],[51,0],[51,0],[46,1],[46,0],[46,0]],
 };
-const seed=()=>({preset:24,sound:[],mono:true,level:100,pan:64,volume:44,bpm:124,transpose:0,
+const seed=()=>({preset:0,presetLabel:"",catalog:CATALOG,sound:[],mono:true,level:100,pan:64,volume:44,bpm:124,transpose:0,
   lfo:[0,40,0,0],steps:PHRASES["ACID LINE"].map(s=>[...s]),octave:4,pages:{sound:0,matrix:0,fx:0}});
 const int=(v,lo,hi)=>Number.isInteger(v)&&v>=lo&&v<=hi;
 function restore(){
@@ -35,8 +37,10 @@ function restore(){
   s.mono=!!x.gs_preset(s.preset);s.sound=[...Array(x.gs_param_count())].map((_,k)=>x.gs_get(k));
   try{
     const k=JSON.parse(localStorage.getItem(KEY));if(!k)return s;
-    if(int(k.preset,0,x.gs_presets()-1))s.preset=k.preset;
+    const base=resolveBase(k.preset,k.catalog,typeof k.presetLabel==="string"?k.presetLabel.slice(0,80):"",legacyNames(),factoryNames());
+    Object.assign(s,base);
     if(Array.isArray(k.sound)&&k.sound.length===s.sound.length&&k.sound.every((v,i)=>int(v,x.gs_param_min(i),x.gs_param_max(i))))s.sound=k.sound;
+    else {s.mono=!!x.gs_preset(s.preset);s.sound=s.sound.map((_,i)=>x.gs_get(i));}
     if(typeof k.mono==="boolean")s.mono=k.mono;
     for(const f of ["level","pan","volume"])if(int(k[f],0,127))s[f]=k[f];
     // The former FX-bus volume was pot zero. Its other pots and sends no longer exist.
@@ -209,6 +213,7 @@ function computeCycle(){
   for(const [id,v] of open)x.gs_set(id,v);raw=grab();
   for(const [id] of open)x.gs_set(id,state.sound[id]);voiced=grab();cycleDirty=false;
 }
+const syncBeats={"4 BARS":16,"2 BARS":8,"1 BAR":4,"1/2":2,"1/4.":1.5,"1/4":1,"1/8.":.75,"1/8":.5,"1/8T":1/3,"1/16":.25,"1/16T":1/6,"1/32":.125};
 const hz=t=>{const m=/([\d.]+)\s*(K?)HZ/.exec(t);return m?+m[1]*(m[2]?1000:1):1;};
 const lfoWave=(shape,ph,seed)=>{const p=ph-Math.floor(ph),r=n=>{const s=Math.sin((Math.floor(ph)+n)*12.9898+seed)*43758.5453;return (s-Math.floor(s))*2-1;};
   switch(shape){case "SINE":return Math.sin(2*Math.PI*p);case "TRI":case "TRIANGLE":return p<.5?4*p-1:3-4*p;case "SAW UP":return 2*p-1;case "SAW":case "SAW DOWN":return 1-2*p;
@@ -243,7 +248,7 @@ function drawPlot(d,kindOverride){
   const now=performance.now()/1000;
   if(kind==="lfo2"||kind==="lfo1"){
     // the read point stays in the centre and the wave scrolls through it
-    const shape=kind==="lfo2"?str(x.gs_param_text(42,state.sound[42])):LFO_SHAPES[state.lfo[0]],rate=kind==="lfo2"?hz(str(x.gs_param_text(43,state.sound[43]))):lfoHz(state.lfo[1]);
+    const shape=kind==="lfo2"?str(x.gs_param_text(42,state.sound[42])):LFO_SHAPES[state.lfo[0]],rate=kind==="lfo2"?((state.sound[45]&2)?state.bpm/60/(syncBeats[str(x.gs_param_text(43,state.sound[43]))]||1):hz(str(x.gs_param_text(43,state.sound[43])))):lfoHz(state.lfo[1]);
     const depth=kind==="lfo1"?Math.abs(state.lfo[2])/64:1,cycles=Math.min(8,Math.max(1.5,rate*2)),span=cycles/rate;
     for(let x0=0;x0<w;x0++)ys.push(mid-lfoWave(shape,(now+(x0/(w-1)-.5)*span)*rate,7)*amp*.9*Math.max(.08,depth));
     plot(g,ys,C.acc,2);g.fillStyle=C.ink;g.fillRect(w>>1,top,1,bot-top);g.fillRect((w>>1)-2,Math.round(ys[w>>1])-2,5,5);return;
@@ -268,7 +273,7 @@ function flashHit(accent){for(const l of document.querySelectorAll(".view .lcd-h
 const soundName=i=>String(i+1).padStart(3,"0")+" "+str(x.gs_preset_name(i));
 function viewSound(){
   $("bank-name").textContent=BANKS[bankOf(state.preset)][2];
-  const n=soundName(state.preset);$("preset-p").title="Sound: "+n;$("preset-p").setAttribute("aria-label","Sound: "+n);
+  const n=state.presetLabel||soundName(state.preset);$("preset-p").title="Sound: "+n;$("preset-p").setAttribute("aria-label","Sound: "+n);
   $("preset-p").classList.toggle("custom",custom);$("keys-sound").textContent=n+(custom?" *":"");
 }
 function markCustom(){if(custom)return;custom=true;viewSound();for(const d of Object.values(desks))readout(d);}
@@ -277,7 +282,7 @@ function soundSheet(bank,from){
   openSheet("SOUND · "+name,items,custom?-1:state.preset,v=>loadPreset(+v),3,from);
 }
 function loadPreset(i){
-  state.preset=i;state.mono=!!x.gs_preset(i);state.sound=state.sound.map((_,k)=>x.gs_get(k));
+  state.preset=i;state.presetLabel="";state.mono=!!x.gs_preset(i);state.sound=state.sound.map((_,k)=>x.gs_get(k));
   send("preset",{value:i});send("mono",{value:state.mono});
   custom=false;cycleDirty=true;viewSound();rebuildDesks();persist();
 }
@@ -425,9 +430,10 @@ function setRec(v){recording=v;$("rec").setAttribute("aria-pressed",String(v));}
 
 // ---------- sound files ----------
 function exportSound(){
-  const lines=["BONGSYNTH SOUND 1","BASE "+state.preset+" "+str(x.gs_preset_name(state.preset)),"MODE "+(state.mono?"MONO":"POLY")];
+  const name=state.presetLabel||str(x.gs_preset_name(state.preset));
+  const lines=["BONGSYNTH SOUND 1","CATALOG "+CATALOG,"BASE "+state.preset+" "+name,"MODE "+(state.mono?"MONO":"POLY")];
   state.sound.forEach((v,k)=>lines.push("P "+k+" "+v+" # "+str(x.gs_param_name(k))));
-  const a=make("a",null,{download:"bongsynth-"+str(x.gs_preset_name(state.preset)).toLowerCase().replace(/[^a-z0-9]+/g,"-")+".txt"});
+  const a=make("a",null,{download:"bongsynth-"+name.toLowerCase().replace(/[^a-z0-9]+/g,"-")+".txt"});
   a.href=URL.createObjectURL(new Blob([lines.join("\n")+"\n"],{type:"text/plain"}));document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
 async function importSound(file){
@@ -435,13 +441,15 @@ async function importSound(file){
   try{
     if(file.size>20000)throw Error("That file is too large.");
     const t=(await file.text()).split(/\r?\n/);if(t[0]!=="BONGSYNTH SOUND 1")throw Error("Not a BongSynth sound file.");
-    let base=0,mono=true,legacyColor=false;const edits=[];
+    let base=0,baseName="",catalog="",mono=true,legacyColor=false;const edits=[];
     for(const l of t.slice(1)){const w=l.split("#")[0].trim().split(/\s+/);
-      if(w[0]==="BASE"&&int(+w[1],0,x.gs_presets()-1))base=+w[1];
+      if(w[0]==="BASE"&&int(+w[1],0,x.gs_presets()-1)){base=+w[1];baseName=w.slice(2).join(" ").slice(0,80);}
+      else if(w[0]==="CATALOG")catalog=w[1];
       else if(w[0]==="MODE")mono=w[1]!=="POLY";
       else if(w[0]==="COLOR")legacyColor=true; // Legacy sound files retain the voice, not this obsolete insert.
       else if(w[0]==="P"){const k=+w[1],v=+w[2];if(int(k,0,x.gs_param_count()-1)&&int(v,x.gs_param_min(k),x.gs_param_max(k)))edits.push([k,v]);}}
-    loadPreset(base);
+    const resolved=resolveBase(base,catalog,baseName,legacyNames(),factoryNames());
+    loadPreset(resolved.preset);state.presetLabel=resolved.presetLabel;
     for(const [k,v] of edits)if(state.sound[k]!==v&&x.gs_set(k,v)){state.sound[k]=v;send("set",{id:k,value:v});custom=true;}
     if(state.mono!==mono){state.mono=mono;send("mono",{value:mono});x.gs_mono(mono?1:0);custom=true;}
     cycleDirty=true;viewSound();rebuildDesks();persist();note.textContent="Loaded "+file.name+"."+(legacyColor?" Legacy COLOR settings were ignored.":"");

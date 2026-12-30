@@ -22,7 +22,7 @@ test('dry engine exports no Color or send effects, retains preset and shaper IDs
  const names=WebAssembly.Module.exports(mod).map(v=>v.name);
  assert.ok(!names.some(n=>/^gs_(?:preset_color|color|send|fx)/.test(n)),names.join(', '));
  assert.equal(typeof x.gs_volume,'function');
- assert.equal(x.gs_presets(),129);
+ assert.equal(x.gs_presets(),240);
  assert.deepEqual([30,31,32,33].map(i=>[x.gs_param_min(i),x.gs_param_max(i)]),[[0,3],[0,127],[-64,63],[0,1]]);
 });
 test('killing a voice produces zero samples with no return tails',()=>{

@@ -1,36 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* GhettoMachine: the instrument tracks' synth (see synth.h).
- *
- * The voice is Felucca-Engines' ANALOG (MIT, Leo Kuroshita / Hügelton Instruments: dsp/felucca/, built as the engines
- * ask, in one unit with their host; eng_analog.c gained a sub level and an interval for OSC 2). The host around it, the
- * envelopes, glide, unison, the note stack, the caps and the pool, is GhettoMachine's. The factory sounds are after
- * Felucca's ANALOG presets, retuned to this host's envelope times. */
-#define FM_ALWAYS_INLINE                  /* (code in RAM here: fastmath.h, gm_ram.h) */
+/* GhettoMachine instrument host: note allocation, envelopes, modulation,
+ * dual-core scheduling and mixing. The voice core is original BongSynth. */
 #include "synth.h"
-
-/* ---------------------------------------------- the engine, as it asks to be built --- */
+#include "gm_ram.h"
 #define NVOICE SYN_VOICES
 #define NPART SYN_TRACKS
-/* P_WAVE2 .. P_O2: GhettoMachine's synth update (eng_analog.c): OSC 2's wave (0 OSC 1's), FM, RING, the SHAPER (type,
- * amount, bias, PRE / POST) and OSC 2's pitch moved by the matrix (1/16 semitone; a voice's own, 0 in the track's) */
-enum { P_E0, P_E1, P_E2, P_E3, P_E4, P_E5, P_E6, P_E7, P_FTYPE, P_SUB, P_INTV, P_ATK, P_REL,
+enum { P_E0, P_E1, P_E2, P_E3, P_E4, P_E5, P_E6, P_E7, P_FTYPE, P_SUB, P_INTV,
        P_WAVE2, P_FM, P_RING, P_SHT, P_SHA, P_BIAS, P_SHPOS, P_O2, P_NUM };
-#include "felucca/felucca_engine.h"
-typedef struct track {
-    int16_t p[P_NUM];                     /* the engine's view of a track's sound (push below) */
-} track_t;
+typedef struct track { int16_t p[P_NUM]; } track_t;
 static track_t trk[NPART];
-/* GhettoMachine 0.5 (CPU): the voices run from RAM (gm_ram.h), out of the XIP cache's way, on both cores: the render
- * loops in RAM (FE_RAM: dsp.c), every helper they use inlined into them (FE_INLINE) */
-#include "gm_ram.h"
-#define FE_INLINE GM_INLINE
-#define FE_RAM GM_RAM
-#ifndef PLAT_HOST                         /* the engine's tables (sine, pitch, filter, tanh: 3.6 KB) in RAM too: the */
-#define FE_TAB static __attribute__((section(".data.fe_tab")))   /* voices read them every sample */
-#endif
-#include "fe_tables.h"
-#include "felucca/dsp.c"
-#include "felucca/eng_analog.c"
+#include "bongsynth_voice.h"
 
 /* -------------------------------------------------------------------- parameters --- */
 static const char *const N_WAVE[] = {"SAW", "SQUARE", "TRI", "SINE", "PWM", "SYNC", "SUB"};
@@ -41,9 +20,18 @@ static const char *const N_WAVE2[] = {"SAME", "SAW", "SQUARE", "TRI", "SINE", "P
 static const char *const N_SHTYPE[] = {"FOLD", "CLIP", "RECTIFY", "CRUSH"};
 static const char *const N_SHPOS[] = {"PRE FLT", "POST FLT"};
 static const char *const N_LSHAPE[] = {"SINE", "TRIANGLE", "SAW UP", "SAW DOWN", "SQUARE", "S&H", "SMOOTH"};
-static const char *const N_L2KEY[] = {"EACH NOTE", "FREE"};
+static const char *const N_L2KEY[] = {"EACH NOTE", "FREE", "NOTE SYNC", "FREE SYNC"};   /* (0.5) + 2: its RATE a division of the tempo */
+#define L2_NDIV 12
+static const char *const N_L2DIV[L2_NDIV] = {"4 BARS", "2 BARS", "1 BAR", "1/2", "1/4.", "1/4", "1/8.", "1/8", "1/8T", "1/16",
+                                             "1/16T", "1/32"};
+static const float L2_BEATS[L2_NDIV] = {16.0f, 8.0f, 4.0f, 2.0f, 1.5f, 1.0f, 0.75f, 0.5f, 0.33333f, 0.25f, 0.16667f, 0.125f};
+static float syn_bpm = 120.0f;
+/* LFO 2 synced: each division's phase step a control tick, worked out again only when the tempo changes (syn_prepare),
+ * by the same operations in the same order as the per-voice sum it replaced: the same bits */
+static float l2_sync_bpm = -1.0f, l2_sync_inc[L2_NDIV];
+static int text_sync;                     /* syn_param_text: LFO 2's RATE reads as a division (syn_text_track's track is synced) */
 static const char *const N_MSRC[MS_NUM] = {"OFF", "LFO 1", "LFO 2", "MOD ENV", "FILT ENV", "AMP ENV", "VELOCITY", "NOTE",
-                                          "RANDOM", "MACRO 1", "MACRO 2", "MACRO 3", "MACRO 4"};
+                                          "RANDOM", "MACRO 1", "MACRO 2", "MACRO 3", "MACRO 4", "PRESSURE"};
 static const char *const N_MDST[MD_NUM] = {"PITCH", "OSC 2", "DETUNE", "CUTOFF", "RESO", "PWM", "MIX", "SUB", "NOISE",
                                           "DRIVE", "FM", "RING", "SHAPER", "BIAS", "LEVEL", "PAN", "LFO 2 RATE"};
 #define SLOT(n) {"MOD" #n " SRC", 0, MS_NUM - 1, 0, SF_ENUM, N_MSRC}, {"MOD" #n " DEST", 0, MD_NUM - 1, 0, SF_ENUM, N_MDST}, \
@@ -94,7 +82,7 @@ static const syn_param_t PARAMS[SP_NUM] = {
     {"SHAPE", 0, 6, 0, SF_ENUM, N_LSHAPE},
     {"RATE", 0, 127, 91, SF_LFOHZ, 0},
     {"FADE IN", 0, 127, 0, SF_FADE, 0},
-    {"RESTART", 0, 1, 0, SF_ENUM, N_L2KEY},
+    {"RESTART", 0, 3, 0, SF_ENUM, N_L2KEY},
     SLOT(1), SLOT(2), SLOT(3), SLOT(4), SLOT(5), SLOT(6),
 };
 _Static_assert(SP_NUM == 64, "a sound's parameters: 64 (the app's lock mask is 64 bits)");
@@ -155,10 +143,17 @@ static char *put_tenths(char *b, float x, const char *unit)   /* 1.2 S */
     return put_str(b, unit);
 }
 
+void syn_tempo(float bpm) { syn_bpm = bpm; }
+
 void syn_param_text(int id, int v, char *buf)
 {
     const syn_param_t *p = syn_param(id);
     char *b = buf;
+    if (id == SP_L2RATE && text_sync && v >= 0 && v <= 127) {
+        b = put_str(b, N_L2DIV[v * L2_NDIV / 128]);   /* LFO 2 synced: the division its RATE picks */
+        *b = 0;
+        return;
+    }
     if (p) {
         switch (p->fmt) {
         case SF_ENUM:
@@ -228,7 +223,10 @@ typedef struct {
 #define MOD(n, s, d, a) SP_XM + 3 * ((n) - 1), s, SP_XM + 3 * ((n) - 1) + 1, d, SP_XM + 3 * ((n) - 1) + 2, a
 /* WAVE DETUNE MIX INTV | SUB NOISE PWM DRIVE | CUT RES FENV FTYPE | KTR VEL SPREAD LEGATO | VOICES GLIDE |
  * AMP A D S R | FILTER A D S R; then the update's own */
-static const syn_preset_t PRESETS[] = {
+/* the first factory set: in the simulator only, for the suites written with it (GM_OLD_PRESETS in the environment);
+ * the FM-1 has the second set, below, and of the first only its names and trims (preset_legacy.inc) */
+#ifdef PLAT_HOST
+static const syn_preset_t PRESETS_OLD[] = {
     {"SQR BASS", 1, {1, 0, 0, 0, 60, 0, 64, 40, 50, 70, 30, 0, 64, 64, 20, 1, 1, 0, 0, 55, 40, 30, 0, 50, 0, 30}, 0},
     /* ACID (0.4, for the 303 generator): LEGATO SLIDE, so a note glides only when it is tied; GLIDE 25 (58 ms) */
     {"ACID", 1, {0, 0, 0, 0, 0, 0, 64, 25, 42, 108, 48, 0, 64, 80, 20, 2, 1, 25, 0, 50, 90, 25, 0, 45, 0, 25}, 0},
@@ -280,12 +278,45 @@ static const syn_preset_t PRESETS[] = {
 #undef V
 #undef ENTRY
 };
+#endif
+/* the second set (0.5): six banks by kind, tools/make_presets.py */
+#define ENTRY(name,mono,color,vals,ext) {name,mono,vals,ext},
+#define V(...) {__VA_ARGS__}
+static const syn_preset_t PRESETS[] = {
+#include "preset_table.inc"
+};
+#undef V
+#undef ENTRY
 #define NPRESETS ((int)(sizeof PRESETS / sizeof PRESETS[0]))
 #undef X
 #undef MOD
-
 #define ENTRY(name,mono,color,vals,ext) SYN_PRESET_COLOR_##color,
-static const uint8_t NEW_COLOR[] = {
+static const uint8_t PRESET_COLOR[] = {
+#include "preset_table.inc"
+};
+#undef ENTRY
+_Static_assert(NPRESETS == SYN_FACTORY_COUNT, "factory catalog size");
+#include "preset_legacy.inc"
+_Static_assert(sizeof LEGACY_TRIM == SYN_FACTORY_V05_COUNT && sizeof LEGACY_NAME / sizeof LEGACY_NAME[0] == SYN_FACTORY_V05_COUNT, "the first set's names and trims");
+#ifdef PLAT_HOST
+#include <stdlib.h>
+static int old_set(void)
+{
+    static int v = -1;
+    if (v < 0)
+        v = getenv("GM_OLD_PRESETS") != 0;
+    return v;
+}
+#else
+#define old_set() 0
+#endif
+int syn_old_presets(void) { return old_set(); }
+const char *syn_legacy_name(int i) { return i >= 0 && i < SYN_FACTORY_V05_COUNT ? LEGACY_NAME[i] : ""; }
+int syn_legacy_trim(int i) { return i >= 0 && i < SYN_FACTORY_V05_COUNT ? LEGACY_TRIM[i] : 0; }
+
+#ifdef PLAT_HOST
+#define ENTRY(name,mono,color,vals,ext) SYN_PRESET_COLOR_##color,
+static const uint8_t OLD_COLOR[] = {
 #include "preset_bank_house.inc"
 #include "preset_bank_electro.inc"
 #include "preset_bank_warehouse.inc"
@@ -293,34 +324,55 @@ static const uint8_t NEW_COLOR[] = {
 };
 #undef ENTRY
 #define OLD_FACTORY_TOTAL (SYN_FACTORY_LEGACY_COUNT + SYN_MOTOR_CITY_COUNT)
-_Static_assert(sizeof NEW_COLOR == SYN_NEW_BANKS * SYN_BANK_SIZE, "four banks of 21 factory sounds");
-_Static_assert(NPRESETS == OLD_FACTORY_TOTAL + (int)sizeof NEW_COLOR, "factory table and recipes agree");
+_Static_assert(sizeof PRESETS_OLD / sizeof PRESETS_OLD[0] == SYN_FACTORY_V05_COUNT && sizeof OLD_COLOR == SYN_NEW_BANKS * SYN_BANK_SIZE, "the first set: 129 too");
+#define TABLE (old_set() ? PRESETS_OLD : PRESETS)
+#else
+#define TABLE PRESETS
+#endif
 int syn_preset_color(int i)
 {
-    return i >= OLD_FACTORY_TOTAL && i < NPRESETS ? NEW_COLOR[i - OLD_FACTORY_TOTAL] : SYN_PRESET_COLOR_KEEP;
+    if (i < 0 || i >= syn_presets())
+        return SYN_PRESET_COLOR_KEEP;
+#ifdef PLAT_HOST
+    if (old_set())
+        return i >= OLD_FACTORY_TOTAL ? OLD_COLOR[i - OLD_FACTORY_TOTAL] : SYN_PRESET_COLOR_KEEP;
+#endif
+    return PRESET_COLOR[i];
 }
 
-int syn_presets(void) { return NPRESETS; }
-const char *syn_preset_name(int i) { return i >= 0 && i < NPRESETS ? PRESETS[i].name : ""; }
+int syn_presets(void) { return old_set() ? SYN_FACTORY_V05_COUNT : NPRESETS; }
+const char *syn_preset_name(int i) { return i >= 0 && i < syn_presets() ? TABLE[i].name : ""; }
 void syn_defaults(int8_t *v, int from)
 {
     int k;
     for (k = from; k < SP_NUM; k++)
         v[k] = PARAMS[k].def;
 }
+/* each factory sound's level trim, tenths of a dB (0.5): measured (tests/synth_levels.c: a note or a chord, the loudest
+ * 100 ms, K-weighted) so every preset comes up about as loud. The app applies it with the track's level */
+static const int8_t PRESET_TRIM[] = {
+#include "synth_levels.inc"
+};
+int syn_preset_trim(int i)
+{
+    if (old_set())
+        return syn_legacy_trim(i);
+    return i >= 0 && i < (int)(sizeof PRESET_TRIM / sizeof PRESET_TRIM[0]) && i < NPRESETS ? PRESET_TRIM[i] : 0;
+}
+
 int syn_preset(int i, int8_t *v)
 {
     const int8_t *e;
     int k;
-    if (i < 0 || i >= NPRESETS)
+    if (i < 0 || i >= syn_presets())
         i = 0;
     for (k = 0; k < SP_NUM_V1; k++)
-        v[k] = PRESETS[i].v[k];
+        v[k] = TABLE[i].v[k];
     syn_defaults(v, SP_NUM_V1);
-    for (e = PRESETS[i].ext; e && e[0] >= 0; e += 2)
+    for (e = TABLE[i].ext; e && e[0] >= 0; e += 2)
         if (e[0] < SP_NUM)
             v[e[0]] = e[1];
-    return PRESETS[i].mono;
+    return TABLE[i].mono;
 }
 
 /* ------------------------------------------------------------------- the host --- */
@@ -335,7 +387,6 @@ typedef struct {
     float aenv, fenv;                     /* 0..1 */
     float pc, pt;                         /* the pitch now and where it goes, 1/16 semitone */
     float vel;                            /* the velocity's gain */
-    float pos, sinc;                      /* SAMPLER: the read position (frames) and its step a sample */
     int32_t p16;                          /* the pitch this block (syn_probe) */
     float gl, gr;                         /* pan gains (both 1: the centre) */
     int32_t amp;                          /* the amplitude a block ago, Q15 */
@@ -354,6 +405,7 @@ typedef struct {
     /* 0.4: the 303's marks (SN_*) */
     uint8_t slide;                        /* slid into: with GLIDE at 0, it glides in SLIDE_GLIDE's time */
     uint8_t acc;                          /* accented: louder for the note */
+    uint8_t priority;                     /* allocation rank, held in the alignment byte before accenv */
     float accenv;                         /* the accent's filter sweep, 1 at the note, falling (ACC_FALL a block) */
     track_t pv;                           /* the engine's parameters for this voice alone (usep) */
 } vx_t;
@@ -363,14 +415,8 @@ static vx_t vx[NVOICE];
 static struct {
     int8_t v[SP_NUM];
     float level;
+    float press, press_to;                /* the keys' pressure, and where it is going */
     uint8_t stack[8], nstack;             /* MONO: the keys held, the newest last */
-    /* SAMPLER */
-    uint8_t sampler, loop, root;
-    const uint8_t *smp;
-    uint32_t frames;
-    float srate, tunef;                   /* the sample's rate / 44100; the tune as a factor */
-    int16_t pm[3];                        /* start, end, loop start, thousandths */
-    uint32_t s0, s1, sl;                  /* the same in frames */
     /* the LFO */
     uint8_t mdest;
     float mlfo, mdepth;
@@ -401,7 +447,24 @@ static int32_t acc_t[2][SYN_CTL];
 static uint8_t used_m[2][SYN_TRACKS], used_lr[2][SYN_TRACKS];
 static struct {
     float pl, pr, rs, ds;                 /* the track's pan gains and its sends */
+    float rb, db, rb_to, db_to;           /* a held move's send boosts now and where they go (syn_perform), 0..1 */
 } mix[SYN_TRACKS];
+/* a held move's cutoff offset now and where it goes (syn_perform), 1/256 cutoff steps; slewed a control block at a time */
+static float pcut[SYN_TRACKS], pcut_to[SYN_TRACKS];
+static int32_t poct[SYN_TRACKS];         /* a held OCT move: the track's voices that many 1/16 semitones up / down */
+/* (0.5) the QUICK MIXER's synth FX held on a track (syn_fx: SFX_* bits), on the beat by the bar's place (syn_grid:
+ * sixteenths into the bar, and how many a control block goes). Worked out once a control block (syn_prepare): the
+ * gate's and the auto-pan's gains at the block's start and end (the mix ramps between them), the pitch move and the
+ * filter's offset; CRUSH is the mix's own (syn_mix_repack) */
+static uint8_t pfx[SYN_TRACKS];
+static float pfx_t[SYN_TRACKS];           /* sixteenths since the move began (PITCH DIVE, RISER) */
+static float pg[SYN_TRACKS][2], ppl[SYN_TRACKS][2], ppr[SYN_TRACKS][2];   /* gate, pan gains: this block, the next */
+static int32_t pmove[SYN_TRACKS];         /* PITCH DIVE / RISER: 1/16 semitones */
+static int32_t pwob[SYN_TRACKS];          /* WOBBLE / RISER: the cutoff's offset, 1/256 steps */
+static float g16, g16_inc = 16.0f * 120.0f / 240.0f / 44100.0f * (float)SYN_CTL;   /* the bar's place; per block */
+#define PF_CUT_STEP (96.0f * 256.0f / 40.0f)   /* the offset's slew a control block: 96 steps in about 29 ms */
+#define PF_SEND_STEP (1.0f / 24.0f)       /* a boost's a control block: all the way in about 17 ms, a sample at a time */
+#define PF_SEND_TOP 0.9f                  /* a boost's send: the track's own raised toward this */
 
 static void push(int t)                   /* the track's sound -> the engine's parameters */
 {
@@ -418,8 +481,6 @@ static void push(int t)                   /* the track's sound -> the engine's p
     p[P_FTYPE] = v[SP_FTYPE];
     p[P_SUB] = v[SP_SUB];
     p[P_INTV] = v[SP_INTV];
-    p[P_ATK] = v[SP_AA];
-    p[P_REL] = v[SP_AR];
     p[P_WAVE2] = v[SP_WAVE2];
     p[P_FM] = v[SP_FM];
     p[P_RING] = v[SP_RING];
@@ -433,7 +494,7 @@ static void push(int t)                   /* the track's sound -> the engine's p
 /* the LFO on the engine's own parameters: the track's values, moved, for this block */
 static void push_mod(int t)
 {
-    static const int8_t P_OF[SM_NUM] = {-1, -1, -1, -1, P_E5, P_E1, P_E2, P_E6, P_E3, P_SUB, -1};
+    static const int8_t P_OF[SM_NUM] = {-1, -1, -1, -1, P_E5, P_E1, P_E2, P_E6, P_E3, P_SUB};
     int d = tk[t].mdest, k;
     push(t);
     if (d < 0 || d >= SM_NUM || (k = P_OF[d]) < 0)
@@ -505,12 +566,12 @@ void syn_init(void)
         tk[t].level = 0.8f;
         mix[t].pl = mix[t].pr = 1.0f;
         mix[t].rs = mix[t].ds = 0.0f;
-        tk[t].sampler = 0;
-        tk[t].smp = 0;
-        tk[t].frames = 0;
-        tk[t].srate = tk[t].tunef = 1.0f;
-        tk[t].root = 60;
-        tk[t].pm[1] = 1000;
+        mix[t].rb = mix[t].db = mix[t].rb_to = mix[t].db_to = 0.0f;
+        pcut[t] = pcut_to[t] = 0.0f;
+        poct[t] = 0;
+        pfx[t] = 0;
+        pmove[t] = pwob[t] = 0;
+        pg[t][0] = pg[t][1] = ppl[t][0] = ppl[t][1] = ppr[t][0] = ppr[t][1] = 1.0f;
         xm_scan(t);
         push(t);
     }
@@ -549,164 +610,152 @@ void syn_set(int t, int id, int v)
     push(t);
 }
 
-/* ------------------------------------------------------------- SAMPLER source --- */
-GM_INLINE int32_t s12_q15(const uint8_t *d, uint32_t i)   /* frame i, Q15 */
-{
-    const uint8_t *b = d + (i >> 1) * 3u;
-    int32_t v = (i & 1u) ? (int32_t)(b[1] >> 4) | (int32_t)b[2] << 4 : (int32_t)b[0] | (int32_t)(b[1] & 0x0Fu) << 8;
-    if (v & 0x800)
-        v -= 4096;
-    return v * 16;                        /* (a negative << is undefined in C) */
-}
-
-static uint32_t zero_near(const uint8_t *d, uint32_t at, uint32_t lo, uint32_t hi)   /* a rising zero crossing */
-{
-    uint32_t k;
-    for (k = 0; k < 256u; k++) {
-        if (at + k + 1u < hi && s12_q15(d, at + k) <= 0 && s12_q15(d, at + k + 1u) > 0)
-            return at + k + 1u;
-        if (at >= lo + k + 1u && s12_q15(d, at - k - 1u) <= 0 && s12_q15(d, at - k) > 0)
-            return at - k;
-    }
-    return at;
-}
-
-static void shape(int t)                  /* the thousandths -> frames */
-{
-    uint32_t n = tk[t].frames, s0, s1, sl;
-    if (n < 2u) {
-        tk[t].s0 = tk[t].s1 = tk[t].sl = 0;
-        return;
-    }
-    s0 = (uint32_t)tk[t].pm[0] * n / 1000u;
-    s1 = (uint32_t)tk[t].pm[1] * n / 1000u;
-    if (s1 > n)
-        s1 = n;
-    if (s0 + 2u > s1)                     /* at least two frames, start before end */
-        s0 = s1 >= 2u ? s1 - 2u : 0;
-    if (s0 + 2u > s1)
-        s1 = s0 + 2u;
-    sl = (uint32_t)tk[t].pm[2] * n / 1000u;
-    if (sl < s0)
-        sl = s0;
-    if (sl + 2u > s1)
-        sl = s1 - 2u;
-    if (tk[t].smp)
-        sl = zero_near(tk[t].smp, sl, s0, s1 - 1u);
-    tk[t].s0 = s0;
-    tk[t].s1 = s1;
-    tk[t].sl = sl;
-}
-
-static void free_track(int t)             /* the track's voices, gone at once (its source changed) */
-{
-    int i;
-    for (i = 0; i < NVOICE; i++)
-        if (vx[i].trk == t) {
-            vx[i].trk = 0;
-            vx[i].astage = vx[i].fstage = vx[i].mstage = 0;
-            vv[i].active = 0;
-        }
-    tk[t].nstack = 0;
-}
-
-void syn_source(int t, int sampler)
-{
-    if (t < 1 || t >= SYN_TRACKS || tk[t].sampler == (sampler != 0))
-        return;
-    free_track(t);
-    tk[t].sampler = (uint8_t)(sampler != 0);
-}
-
-void syn_sample(int t, const uint8_t *packed, uint32_t frames, uint32_t rate)
-{
-    if (t < 1 || t >= SYN_TRACKS)
-        return;
-    free_track(t);
-    tk[t].smp = frames >= 2u ? packed : 0;
-    tk[t].frames = tk[t].smp ? frames : 0;
-    tk[t].srate = (float)(rate ? rate : 44100u) / 44100.0f;
-    shape(t);
-}
-
-void syn_sample_shape(int t, int start, int end, int loop, int lstart, int root, int tune)
-{
-    if (t < 1 || t >= SYN_TRACKS)
-        return;
-    tk[t].pm[0] = (int16_t)clamp(start, 0, 1000);
-    tk[t].pm[1] = (int16_t)clamp(end, 0, 1000);
-    tk[t].pm[2] = (int16_t)clamp(lstart, 0, 1000);
-    tk[t].loop = (uint8_t)(loop != 0);
-    tk[t].root = (uint8_t)clamp(root, 0, 127);
-    tk[t].tunef = 1.0f + (float)clamp(tune, -50, 50) * 0.000578f;   /* 2^(c / 1200), near enough for +-50 cents */
-    shape(t);
-}
-
-uint32_t syn_sample_frames(int t) { return t >= 1 && t < SYN_TRACKS ? tk[t].frames : 0; }
-
-/* a SAMPLER voice's block: the sample read at its step, linearly between frames, round its loop or ending at its end,
- * then the drive and the filter as ANALOG's, and the amplitude */
-GM_RAM static void sample_render(int t, int i, const track_t *tp, int32_t *out, uint32_t n)
-{
-    voice_t *v = &vv[i];
-    vx_t *x = &vx[i];
-    const int16_t *p = tp->p;
-    const uint8_t *d = tk[t].smp;
-    float pos = x->pos, inc = x->sinc, end = (float)tk[t].s1, lst = (float)tk[t].sl;
-    uint32_t last = tk[t].frames - 1u, k, ft = (uint32_t)p[P_FTYPE];
-    int loop = tk[t].loop && tk[t].s1 > tk[t].sl + 16u;
-    int32_t cut = (p[P_E4] << 8) + x->m.cutoff + (p[P_E7] * (v->pitch16 - 60 * 16) >> 4);
-    int32_t ic1 = v->s[0], ic2 = v->s[1], drv = p[P_E6], drive = 32768 + p[P_E6] * 512, fk = ANALOG_K(p[P_E5]);
-    tsvf_t flt;
-    shp_t sh;
-    uint32_t shp = p[P_SHA] ? 1u + (uint32_t)(p[P_SHPOS] != 0) : 0u;   /* the SHAPER: 0 off, 1 PRE, 2 POST */
-    if (!d)
-        return;
-    if (shp)
-        shp_begin(&sh, p, v, x->m.inc);
-    tsvf_coef(&flt, cut, p[P_E5]);
-    for (k = 0; k < n; k++) {
-        int32_t a, b, s, y;
-        uint32_t ip;
-        if (pos >= end) {
-            if (!loop) {                  /* once through: the voice is done (freed at the next block) */
-                x->astage = x->fstage = x->mstage = 3;
-                x->aenv = 0.0f;
-                break;
-            }
-            pos = lst + (pos - end);
-            if (pos >= end)
-                pos = lst;
-        }
-        ip = (uint32_t)pos;
-        a = s12_q15(d, ip);
-        b = s12_q15(d, ip < last ? ip + 1u : ip);
-        s = a + (int32_t)((float)(b - a) * (pos - (float)ip));
-        pos += inc;
-        if (shp == 1u)
-            s = shp_run(&sh, s);
-        if (drv)
-            s = softclip(((s >> 2) * (drive >> 2)) >> 11);
-        y = soft_knee(analog_tap(&flt, fk, s >> 1, &ic1, &ic2, ft), 16000);
-        if (shp == 2u)
-            y = clamp(shp_run(&sh, y), -32767, 32767);
-        out[k] += voice_amp(y * 2, &x->m, k) * 2;
-    }
-    x->pos = pos;
-    v->s[0] = ic1;
-    v->s[1] = ic2;
-    if (shp)
-        shp_end(&sh, v);
-}
-
-GM_INLINE void render_voice(int i, int32_t *out)
+GM_RAM static __attribute__((noinline)) void render_voice(int i, int32_t *out)
 {
     int t = vx[i].trk;
-    const track_t *tp = vx[i].usep ? &vx[i].pv : &trk[t];   /* the matrix moved some of its parameters: its own */
-    if (tk[t].sampler)
-        sample_render(t, i, tp, out, SYN_CTL);
-    else                                  /* (ENG_ANALOG.render, called directly: RAM code calls no pointer) */
-        analog_render((track_t *)tp, &vv[i], out, SYN_CTL, &vx[i].m);
+    const track_t *tp = vx[i].usep ? &vx[i].pv : &trk[t];
+    bs_render(tp, &vv[i], out, &vx[i].m, tk[t].v[SP_LEGATO] == 2);
+}
+
+void syn_perform(int t, int cut, float rev, float dly, int oct)
+{
+    if (t < 1 || t >= SYN_TRACKS)
+        return;
+    pcut_to[t] = (float)clamp(cut, -127, 127) * 256.0f;
+    poct[t] = clamp(oct, -4, 4) * 192;    /* (at once: the notes sounding jump with it, the oscillators' phase kept) */
+    mix[t].rb_to = rev < 0.0f ? 0.0f : rev > 1.0f ? 1.0f : rev;
+    mix[t].db_to = dly < 0.0f ? 0.0f : dly > 1.0f ? 1.0f : dly;
+}
+
+/* (0.5, the screen) Track t's sounding voices, up to max: what 0 the amp envelope, 1 the filter's, 2 MOD ENV (stage:
+ * 1 attack, 2 decay / sustain, 3 release; a its level 0..1), 3 LFO 2 (a its phase 0..1, b its value -1..1; the newest
+ * voice first, so the page follows one note until a newer one starts or it ends) */
+int syn_voice_view(int t, int what, uint8_t *stage, float *a, float *b, int max)
+{
+    int i, j, n = 0, best = -1;
+    if (what == 3)
+        for (i = 0; i < NVOICE; i++)
+            if (vx[i].trk == t && vx[i].astage && (best < 0 || (int32_t)(vv[i].age - vv[best].age) > 0))
+                best = i;
+    for (j = best < 0 ? 0 : -1; j < NVOICE && n < max; j++) {
+        const vx_t *x;
+        i = j < 0 ? best : j;
+        x = &vx[i];
+        if (x->trk != t || !x->astage || (j >= 0 && i == best))
+            continue;
+        stage[n] = what == 0 ? x->astage : what == 1 ? x->fstage : what == 2 ? x->mstage : 1;
+        a[n] = what == 0 ? x->aenv : what == 1 ? x->fenv : what == 2 ? x->menv : x->l2ph;
+        b[n] = what == 3 ? x->l2out : 0.0f;
+        n++;
+    }
+    return n;
+}
+
+/* (0.5, the screen) Matrix slot k's move now on track t's newest voice: its source times its amount, -1..1-ish (0:
+ * no voice, or the slot off) */
+float syn_slot_now(int t, int k)
+{
+    const int8_t *s;
+    const vx_t *x;
+    int i, best = -1, src, amt;
+    float sv;
+    if (t < 1 || t >= SYN_TRACKS || k < 0 || k >= SYN_SLOTS)
+        return 0.0f;
+    for (i = 0; i < NVOICE; i++)
+        if (vx[i].trk == t && vx[i].astage && (best < 0 || (int32_t)(vv[i].age - vv[best].age) > 0))
+            best = i;
+    s = tk[t].v;
+    src = s[SP_XM + 3 * k];
+    amt = s[SP_XM + 3 * k + 2];
+    if (best < 0 || !src || !amt || src >= MS_NUM)
+        return 0.0f;
+    x = &vx[best];
+    switch (src) {
+    case MS_LFO1: sv = tk[t].mlfo; break;
+    case MS_LFO2: sv = x->l2out; break;
+    case MS_MENV: sv = x->menv; break;
+    case MS_FENV: sv = x->fenv; break;
+    case MS_AENV: sv = x->aenv; break;
+    case MS_VEL: sv = x->velr; break;
+    case MS_NOTE: sv = ((float)vv[best].note - 60.0f) * (1.0f / 60.0f); break;
+    case MS_RND: sv = x->rnd; break;
+    case MS_PRESS: sv = tk[t].press; break;
+    default: sv = (float)s[SP_M1 + src - MS_M1] * (1.0f / 127.0f); break;
+    }
+    return sv * (float)amt * (1.0f / 64.0f);
+}
+
+int syn_perform_now(int t, int what)       /* a held move now (the tests): 0 the cutoff offset in steps, 1 2 the boosts x 1000 */
+{
+    if (t < 1 || t >= SYN_TRACKS)
+        return 0;
+    if (what == 3)
+        return (int)(poct[t] / 192);
+    if (what == 4)
+        return pfx[t];
+    if (what == 5)
+        return (int)pmove[t];
+    return what == 0 ? (int)(pcut[t] / 256.0f + (pcut[t] < 0.0f ? -0.5f : 0.5f))
+                     : (int)((what == 1 ? mix[t].rb : mix[t].db) * 1000.0f + 0.5f);
+}
+
+void syn_fx(int t, unsigned mask)
+{
+    if (t < 1 || t >= SYN_TRACKS)
+        return;
+    if ((mask & (SFX_DIVE | SFX_RISE)) != (pfx[t] & (SFX_DIVE | SFX_RISE)))
+        pfx_t[t] = 0.0f;                  /* (a new pitch move: from where the notes are) */
+    pfx[t] = (uint8_t)mask;
+}
+
+void syn_grid(float pos16, float per_sample)
+{
+    if (pos16 >= 0.0f)                    /* (stopped: < 0, it runs on at the tempo) */
+        g16 = pos16;
+    g16_inc = per_sample * (float)SYN_CTL;
+}
+
+static float sin_turn(float x)            /* sin(2 pi x), x any: two parabolas (as LFO 2's SINE) */
+{
+    float u = 2.0f * (x - (float)(int32_t)(x < 0.0f ? x - 1.0f : x));
+    return u < 1.0f ? 4.0f * u * (1.0f - u) : -4.0f * (u - 1.0f) * (2.0f - u);
+}
+
+static void pfx_step(int t)               /* a track's held FX for this control block (syn_prepare) */
+{
+    const unsigned m = pfx[t];
+    const float at = g16 + 0.5f * g16_inc;   /* (the block's middle) */
+    float g = 1.0f, pan = 0.0f, x;
+    pg[t][0] = pg[t][1];
+    ppl[t][0] = ppl[t][1];
+    ppr[t][0] = ppr[t][1];
+    pmove[t] = pwob[t] = 0;
+    if (!m) {
+        pg[t][1] = ppl[t][1] = ppr[t][1] = 1.0f;
+        return;
+    }
+    if (m & SFX_GATE16)                   /* GATE: on for the first half of each sixteenth (each eighth-note triplet) */
+        g = at - (float)(int32_t)at < 0.5f ? 1.0f : 0.0f;
+    else if (m & SFX_GATE8T)
+        g = at * 0.75f - (float)(int32_t)(at * 0.75f) < 0.5f ? 1.0f : 0.0f;
+    if (m & SFX_PAN)                      /* AUTOPAN: left and right once every half bar */
+        pan = 0.9f * sin_turn(at * (1.0f / 8.0f));
+    if (m & SFX_WOBBLE)                   /* WOBBLE: the filter shut and open again every eighth */
+        pwob[t] = -(int32_t)((0.5f + 0.5f * sin_turn(at * 0.5f + 0.25f)) * (72.0f * 256.0f));
+    pfx_t[t] += g16_inc;
+    if (m & SFX_DIVE) {                   /* PITCH DIVE: an octave down over a beat, then held */
+        x = pfx_t[t] * 0.25f;
+        x = x > 1.0f ? 1.0f : x;
+        pmove[t] = -(int32_t)(x * (2.0f - x) * 192.0f);
+    } else if (m & SFX_RISE) {            /* RISER: an octave up over a bar, the filter opening with it */
+        x = pfx_t[t] * (1.0f / 16.0f);
+        x = x > 1.0f ? 1.0f : x;
+        pmove[t] = (int32_t)(x * x * 192.0f);
+        pwob[t] += (int32_t)(x * (48.0f * 256.0f));
+    }
+    pg[t][1] = g;
+    ppl[t][1] = pan > 0.0f ? 1.0f - pan : 1.0f;
+    ppr[t][1] = pan < 0.0f ? 1.0f + pan : 1.0f;
 }
 
 void syn_mixer(int t, int pan, float rev, float dly)
@@ -721,10 +770,18 @@ void syn_mixer(int t, int pan, float rev, float dly)
     mix[t].ds = dly < 0.0f ? 0.0f : dly;
 }
 
+void syn_text_track(int t) { text_sync = t >= 1 && t < SYN_TRACKS && (tk[t].v[SP_L2KEY] & 2); }
+
+void syn_pressure(int t, float p)
+{
+    if (t >= 1 && t < SYN_TRACKS)
+        tk[t].press_to = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
+}
+
 void syn_level(int t, float level)
 {
     if (t >= 1 && t < SYN_TRACKS)
-        tk[t].level = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
+        tk[t].level = level < 0.0f ? 0.0f : level > 4.0f ? 4.0f : level;   /* (over 1: a quiet preset's trim, 0.5) */
 }
 
 static void rel(int i)                    /* a voice lets go */
@@ -733,7 +790,6 @@ static void rel(int i)                    /* a voice lets go */
         vx[i].astage = vx[i].fstage = vx[i].mstage = 3;
         vx[i].held = 0;
         vx[i].gate = 0;
-        vv[i].gate = 0;
     }
 }
 
@@ -746,48 +802,64 @@ static int pool_used(void)
     return n;
 }
 
-/* the voice to give up, of those the pool counts (not already shed): the quietest letting go, else the oldest, of
- * those not on track `except` (0: any) */
-static int voice_victim(int except)
+/* A MONO track claims its lead dynamically; an idle part never reserves
+ * a physical slot. Protect all mono voices from poly note-ons, and each
+ * track's lead from other tracks' unison extras. */
+enum { VOICE_POLY, VOICE_MONO_EXTRA, VOICE_MONO_LEAD };
+
+static int keep_stack(int i, int track, int width)
 {
-    int i, best = -1;
-    for (i = 0; i < NVOICE; i++)
-        if (vx[i].trk && !vx[i].choke && vx[i].trk != except && vx[i].astage == 3 &&
-            (best < 0 || vx[i].aenv < vx[best].aenv))
-            best = i;
-    if (best >= 0)
-        return best;
-    for (i = 0; i < NVOICE; i++)
-        if (vx[i].trk && !vx[i].choke && vx[i].trk != except &&
-            (best < 0 || (int32_t)(vv[i].age - vv[best].age) < 0))
-            best = i;
+    return track && vx[i].trk == track && vx[i].nuni == width && vx[i].priority != VOICE_POLY;
+}
+
+/* Within the allowed priority, prefer releases, then the quietest release,
+ * then the oldest note. Equal age stays at the first (lowest) slot. */
+static int voice_victim(int track, int width, int max_priority)
+{
+    int best = -1;
+    for (int i = 0; i < NVOICE; i++) {
+        const vx_t *x = &vx[i];
+        if (!x->trk || x->choke || x->priority > max_priority || keep_stack(i, track, width))
+            continue;
+        if (best >= 0) {
+            const vx_t *b = &vx[best];
+            if (x->priority > b->priority) continue;
+            if (x->priority == b->priority) {
+                int release = x->astage == 3, old_release = b->astage == 3;
+                if (release < old_release) continue;
+                if (release == old_release) {
+                    if (release && x->aenv > b->aenv) continue;
+                    if ((!release || x->aenv == b->aenv) &&
+                        (int32_t)(vv[i].age - vv[best].age) >= 0) continue;
+                }
+            }
+        }
+        best = i;
+    }
     return best;
 }
 
-/* a voice for a new note: a free one while the pool has room (0.5, the budgets: the pool is a count of voices
- * sounding, not the first `pool` slots, so shedding picks which voice goes); else the one to give up */
-static int voice_take(int except)
+/* While below the cap count, find a free slot, or reclaim a slot already
+ * fading after a previous cut. A poly retrigger cannot take a protected tail. */
+static int voice_take(int track, int width, int max_priority)
 {
-    int i;
     if (pool_used() < pool) {
-        for (i = 0; i < NVOICE; i++)
+        for (int i = 0; i < NVOICE; i++)
             if (!vx[i].trk)
                 return i;
-        for (i = 0; i < NVOICE; i++)      /* every slot taken, some by voices shed and fading: one of those */
-            if (vx[i].choke && vx[i].trk != except)
+        for (int i = 0; i < NVOICE; i++)
+            if (vx[i].choke && vx[i].priority <= max_priority && !keep_stack(i, track, width))
                 return i;
     }
-    return voice_victim(except);
+    return voice_victim(track, width, max_priority);
 }
 
-static void voice_start(int i, int t, int note, float vel, int32_t gate, int uni, int nuni, int glide)
+static void voice_start(int i, int t, int note, float vel, int32_t gate, int uni, int nuni, int glide, int priority)
 {
     voice_t *v = &vv[i];
     vx_t *x = &vx[i];
     const int8_t *s = tk[t].v;
     int sounding = x->trk == t && x->astage;   /* the track's own voice, still sounding: phases and filter go on */
-    uint32_t ph0 = v->ph[0], ph1 = v->ph[1], ph2 = v->ph[2];
-    int32_t s0 = v->s[0], s1 = v->s[1];
     float spread, pan;
     if (!sounding) {                      /* the engine wants a new voice's state zero */
         uint32_t k;
@@ -802,25 +874,10 @@ static void voice_start(int i, int t, int note, float vel, int32_t gate, int uni
         x->l2rate = 0.0f;
     }
     v->note = (uint8_t)note;
-    v->vel = (uint8_t)(vel * 127.0f);
-    v->gate = 1;
-    v->active = 1;
     v->age = ++ages;
-    ENG_ANALOG.note_on(&trk[t], v);
-    if (sounding) {                       /* engine_t.keep: the phases and the filter (s[0], s[1]) */
-        v->ph[0] = ph0;
-        v->ph[1] = ph1;
-        v->ph[2] = ph2;
-        v->s[0] = s0;
-        v->s[1] = s1;
-    }
-    x->pos = (float)tk[t].s0;             /* SAMPLER: from its start (the LFO's START moves it) */
-    if (tk[t].mdest == SM_START && tk[t].mdepth != 0.0f && tk[t].s1 > tk[t].s0 + 2u) {
-        float p = x->pos + tk[t].mlfo * tk[t].mdepth * 0.5f * (float)(tk[t].s1 - tk[t].s0);
-        x->pos = p < 0.0f ? 0.0f : p > (float)(tk[t].s1 - 2u) ? (float)(tk[t].s1 - 2u) : p;
-    }
     x->trk = (uint8_t)t;
     x->choke = 0;
+    x->priority = (uint8_t)priority;
     x->held = (uint8_t)(gate < 0);
     x->gate = gate < 0 ? 0 : gate > 0 ? gate : 1;
     x->uni = (uint8_t)uni;
@@ -831,7 +888,7 @@ static void voice_start(int i, int t, int note, float vel, int32_t gate, int uni
     x->acc = (uint8_t)((nflags & SN_ACCENT) != 0);
     x->accenv = x->acc ? 1.0f : 0.0f;
     x->rnd = rnd1();
-    x->l2ph = s[SP_L2KEY] ? (rnd1() + 1.0f) * 0.5f : 0.0f;   /* LFO 2: from its start each note, or anywhere */
+    x->l2ph = (s[SP_L2KEY] & 1) ? (rnd1() + 1.0f) * 0.5f : 0.0f;   /* LFO 2: from its start each note, or anywhere */
     x->l2a = x->l2b;
     x->l2b = rnd1();
     x->l2fade = s[SP_L2FADE] ? 0.0f : 1.0f;
@@ -865,7 +922,7 @@ static void poly_on(int t, int note, float vel, int32_t gate)
 {
     int i, n = 0, cap = clamp(tk[t].v[SP_VOICES], 1, 8), same = -1, oldest = -1;
     for (i = 0; i < NVOICE; i++) {
-        if (vx[i].trk != t || !vx[i].astage)
+        if (vx[i].trk != t || !vx[i].astage || vx[i].choke || vx[i].priority != VOICE_POLY)
             continue;
         if (vv[i].note == note)
             same = i;
@@ -880,9 +937,9 @@ static void poly_on(int t, int note, float vel, int32_t gate)
     else if (n >= cap)                    /* the track's cap: its oldest note gives way */
         i = oldest;
     else
-        i = voice_take(0);
+        i = voice_take(0, 0, VOICE_POLY);
     if (i >= 0)
-        voice_start(i, t, note, vel, gate, 0, 1, 0);
+        voice_start(i, t, note, vel, gate, 0, 1, 0, VOICE_POLY);
 }
 
 static void mono_on(int t, int note, float vel, int32_t gate)
@@ -891,13 +948,16 @@ static void mono_on(int t, int note, float vel, int32_t gate)
     int glide = tk[t].v[SP_GLIDE] != 0;
     for (i = 0; i < NVOICE; i++) {
         vx_t *x = &vx[i];
-        if (x->trk != t || !x->astage)
+        if (x->trk != t || !x->astage || x->choke)
             continue;
-        if (x->nuni == U && x->uni < U && have[x->uni] < 0) {
+        if (x->priority != VOICE_POLY && x->nuni == U && x->uni < U && have[x->uni] < 0) {
             have[x->uni] = i;
             gated |= x->astage < 3;
         } else {
-            rel(i);                       /* a voice of another stack size: lets go */
+            // A previous stack that no longer represents the held note
+            // lets go; its lead is no longer a reservation.
+            if (x->priority == VOICE_MONO_LEAD) x->priority = VOICE_MONO_EXTRA;
+            rel(i);
         }
     }
     for (u = 0; u < U; u++) {
@@ -907,9 +967,10 @@ static void mono_on(int t, int note, float vel, int32_t gate)
             continue;
         }
         if (i < 0)
-            i = voice_take(t);
+            i = voice_take(t, U, u ? VOICE_POLY : VOICE_MONO_EXTRA);
         if (i >= 0)                       /* (LEGATO SLIDE: a note not tied starts where it is, as a 303's) */
-            voice_start(i, t, note, vel, gate, u, U, glide && tk[t].v[SP_LEGATO] != 2);
+            voice_start(i, t, note, vel, gate, u, U, glide && tk[t].v[SP_LEGATO] != 2,
+                        u ? VOICE_MONO_EXTRA : VOICE_MONO_LEAD);
     }
 }
 
@@ -940,7 +1001,8 @@ static int slide_to(int t, int note, int32_t gate, int mono)
 {
     int i, n = 0, newest = -1;
     for (i = 0; i < NVOICE; i++) {
-        if (vx[i].trk != t || !vx[i].astage || vx[i].astage >= 3)
+        if (vx[i].trk != t || !vx[i].astage || vx[i].astage >= 3 || vx[i].choke ||
+            (vx[i].priority != VOICE_POLY) != (mono != 0))
             continue;
         if (mono) {
             retarget(i, note, gate, 1);
@@ -960,7 +1022,7 @@ void syn_note_on(int t, int note, float vel, int32_t gate, int mono) { syn_note_
 
 void syn_note_on_f(int t, int note, float vel, int32_t gate, int mono, int flags)
 {
-    if (t < 1 || t >= SYN_TRACKS || note < 1 || note > 127 || (tk[t].sampler && !tk[t].smp))
+    if (t < 1 || t >= SYN_TRACKS || note < 1 || note > 127)
         return;
     nflags = flags;
     if ((flags & SN_SLIDE) && slide_to(t, note, gate, mono)) {
@@ -990,7 +1052,8 @@ void syn_note_off(int t, int note)
         if (tk[t].nstack) {               /* back down to the key below, tied */
             top = tk[t].stack[tk[t].nstack - 1];
             for (i = 0; i < NVOICE; i++)
-                if (vx[i].trk == t && vx[i].held && vx[i].astage < 3)
+                if (vx[i].trk == t && vx[i].held && vx[i].astage < 3 && !vx[i].choke &&
+                    vx[i].priority != VOICE_POLY)
                     retarget(i, top, -1, tk[t].v[SP_GLIDE] != 0);
             return;
         }
@@ -1018,19 +1081,19 @@ void syn_kill(void)
     for (i = 0; i < NVOICE; i++) {
         vx[i].trk = 0;
         vx[i].astage = vx[i].fstage = vx[i].mstage = 0;
-        vv[i].active = 0;
     }
     for (i = 0; i < SYN_TRACKS; i++)
         tk[i].nstack = 0;
 }
 
-/* the voices that may sound. Over it, the quietest letting go, then the oldest, are shed: let go and faded out in
- * about 10 ms whatever their release (a pad's long release kept a shed voice rendering for seconds) */
+/* Reduce the audible allocation to the governor's cap: poly first, then
+ * mono extras, then leads only if the cap demands it. All cuts retain
+ * the existing ~10 ms fade; priority cannot bypass the deadline guard. */
 void syn_pool(int n)
 {
     int i;
     pool = clamp(n, 1, NVOICE);
-    while (pool_used() > pool && (i = voice_victim(0)) >= 0) {
+    while (pool_used() > pool && (i = voice_victim(0, 0, VOICE_MONO_LEAD)) >= 0) {
         rel(i);
         vx[i].astage = vx[i].fstage = vx[i].mstage = 3;
         vx[i].choke = 1;
@@ -1052,7 +1115,7 @@ int syn_pitch16(int t)
     for (i = 0; i < NVOICE; i++)
         if (vx[i].trk == t && vx[i].astage && (best < 0 || (int32_t)(vv[i].age - vv[best].age) > 0))
             best = i;
-    return best < 0 ? -1 : (int)(vx[best].pc + 0.5f);
+    return best < 0 ? -1 : (int)(vx[best].pc + 0.5f) + (int)poct[t] + (int)pmove[t];   /* (a held OCT, DIVE, RISER with it) */
 }
 
 /* ---------------------------------------------------------------- a block --- */
@@ -1117,6 +1180,7 @@ static void matrix(int t, int i, float *acc)
         case MS_VEL: sv = x->velr; break;
         case MS_NOTE: sv = ((float)vv[i].note - 60.0f) * (1.0f / 60.0f); break;
         case MS_RND: sv = x->rnd; break;
+        case MS_PRESS: sv = tk[t].press; break;
         default: sv = (float)s[SP_M1 + src - MS_M1] * (1.0f / 127.0f); break;
         }
         a = (float)amt * (1.0f / 64.0f);
@@ -1126,11 +1190,31 @@ static void matrix(int t, int i, float *acc)
     }
 }
 
+/* GhettoMachine 0.5 (CPU): the voices' share for the first core (syn_half 0), of 256, the rest the second's: the app
+ * moves it so that both finish together (app.c syn_block). Dealt as Bresenham deals a line's steps: at 128, one each in
+ * turn, as before. Which core renders a voice changes nothing heard: each half's voices are summed in integers */
+static int split_q8 = 128;
+void syn_split(int share0_q8) { split_q8 = share0_q8 < 0 ? 0 : share0_q8 > 256 ? 256 : share0_q8; }
+
 void syn_prepare(void)
 {
-    int i, h = 0;
-    for (i = 1; i < SYN_TRACKS; i++)
+    int i, h = 0, deal = 128;
+    const float bpm = syn_bpm;
+    if (bpm != l2_sync_bpm) {
+        for (i = 0; i < L2_NDIV; i++)
+            l2_sync_inc[i] = bpm * (1.0f / 60.0f) / L2_BEATS[i] * ((float)SYN_CTL / 44100.0f);
+        l2_sync_bpm = bpm;
+    }
+    for (i = 1; i < SYN_TRACKS; i++) {
+        tk[i].press += (tk[i].press_to - tk[i].press) * 0.35f;   /* (a block at a time: no steps in the filter) */
         push_mod(i);
+        if (pcut[i] != pcut_to[i]) {      /* a held move's cutoff, slewed (syn_perform) */
+            const float d = pcut_to[i] - pcut[i];
+            pcut[i] = d > PF_CUT_STEP ? pcut[i] + PF_CUT_STEP : d < -PF_CUT_STEP ? pcut[i] - PF_CUT_STEP : pcut_to[i];
+        }
+        pfx_step(i);
+    }
+    g16 += g16_inc;
     for (i = 0; i < NVOICE; i++) {
         voice_t *v = &vv[i];
         vx_t *x = &vx[i];
@@ -1152,14 +1236,13 @@ void syn_prepare(void)
         if (x->astage == 3 && x->aenv < 0.0003f) {   /* faded out: free */
             x->trk = 0;
             x->astage = x->fstage = x->mstage = 0;
-            v->active = 0;
             continue;
         }
         x->fenv = env_step(&x->fstage, x->fenv, s, SP_FA, SP_FD, SP_FS, SP_FR);
         x->menv = env_step(&x->mstage, x->menv, s, SP_MA, SP_MD, SP_MS, SP_MR);
         {   /* LFO 2: each note's own */
             int ri = clamp(s[SP_L2RATE] + (int32_t)x->l2rate, 0, 127);
-            x->l2ph += L2_INC[ri];
+            x->l2ph += (s[SP_L2KEY] & 2) ? l2_sync_inc[ri * L2_NDIV / 128] : L2_INC[ri];
             if (x->l2ph >= 1.0f) {
                 x->l2ph -= (float)(int32_t)x->l2ph;
                 x->l2a = x->l2b;
@@ -1190,7 +1273,7 @@ void syn_prepare(void)
         }
         mfine = x->fine;
         {
-            int32_t mp = tk[t].mdest == SM_PITCH ? (int32_t)(tk[t].mlfo * tk[t].mdepth * 192.0f) : 0;
+            int32_t mp = (tk[t].mdest == SM_PITCH ? (int32_t)(tk[t].mlfo * tk[t].mdepth * 192.0f) : 0) + poct[t] + pmove[t];
             if (acc[MD_PITCH] == 0.0f && !s[SP_DRIFT]) {
                 p16 = clamp((int32_t)(x->pc + 0.5f) + mp, 0, 2047);
             } else {                      /* the matrix's and DRIFT's moves: between 1/16 semitones by the fine tune */
@@ -1205,11 +1288,7 @@ void syn_prepare(void)
         inc = pitch_inc((uint32_t)p16);
         if (mfine)
             inc += (uint32_t)((int32_t)(inc >> 12) * mfine);
-        v->pitch16 = v->pitch_cur = p16;
         x->m.inc = inc;
-        if (tk[t].sampler)                /* the sample's step: the note over its root, its rate, the tune, unison */
-            x->sinc = (float)pitch_inc((uint32_t)p16) / (float)pitch_inc((uint32_t)tk[t].root * 16u) * tk[t].srate *
-                      tk[t].tunef * (1.0f + (float)mfine * (1.0f / 4096.0f));
         x->m.pitch16 = p16;
         x->m.fine = mfine;
         a = x->aenv * x->vel * tk[t].level * UNI_GAIN[x->nuni <= 4 ? x->nuni : 4];
@@ -1236,6 +1315,9 @@ void syn_prepare(void)
         else if (tk[t].mdest == SM_PWM)
             x->m.shape = clamp(x->m.shape + (int32_t)(tk[t].mlfo * tk[t].mdepth * (63.0f * 256.0f)), 0,
                                127 << 8);
+        if (pcut[t] != 0.0f)              /* a held FILTER CLOSE / OPEN (syn_perform) */
+            x->m.cutoff += (int32_t)pcut[t];
+        x->m.cutoff += pwob[t];           /* WOBBLE, RISER (syn_fx) */
         if (acc[MD_CUTOFF] != 0.0f)
             x->m.cutoff += (int32_t)(acc[MD_CUTOFF] * (127.0f * 256.0f));
         if (s[SP_DRIFT])
@@ -1277,10 +1359,11 @@ void syn_prepare(void)
 #undef MV
             x->usep = 1;
         }
-        x->m.envq15 = (int32_t)(x->aenv * 32767.0f);
-        v->env = (int32_t)(x->aenv * 16777216.0f);
+        deal += split_q8;                 /* (the first core's when the deal reaches a whole voice) */
+        h = deal >= 256 ? 0 : 1;
+        if (!h)
+            deal -= 256;
         x->half = (uint8_t)h;
-        h ^= 1;
     }
 }
 
@@ -1313,7 +1396,7 @@ GM_RAM void syn_half(uint32_t h)
             for (k = 0; k < SYN_CTL; k++)
                 tmp[k] = 0;
             render_voice(i, tmp);
-            for (k = 0; k < SYN_CTL; k++) {   /* (mulq15's result, without its overflow: a loud voice passes 2^16) */
+            for (k = 0; k < SYN_CTL; k++) {   /* (a loud voice can exceed 16 bits) */
                 l[k] += mulq16(tmp[k], (uint32_t)gl << 1);
                 r[k] += mulq16(tmp[k], (uint32_t)gr << 1);
             }
@@ -1324,9 +1407,6 @@ GM_RAM void syn_half(uint32_t h)
 static volatile float trk_pk[SYN_TRACKS];   /* each track's peak in the mix since the screen last looked */
 static float trk_l[SYN_TRACKS][SYN_CTL], trk_r[SYN_TRACKS][SYN_CTL];   /* the last block, each track alone */
 static float trk_send[SYN_TRACKS][SYN_CTL];
-static syn_insert_fn trk_insert[SYN_TRACKS];
-static uint32_t trk_idle[SYN_TRACKS];     /* the track's insert said it sleeps on silence (syn_insert_fn's 1): nothing to
-                                           * mix, nothing to call, until a voice sounds on the track or its insert is set */
 static uint32_t trk_on[SYN_TRACKS];       /* this block: the track is in the mix (syn_mix_track; a word each: either
                                            * core writes its own tracks') */
 static uint32_t trk_used;                 /* bit t: track t sounded in it */
@@ -1340,7 +1420,6 @@ void syn_cut_track(int t)
         if (vx[i].trk == t) {
             vx[i].trk = 0;
             vx[i].astage = vx[i].fstage = vx[i].mstage = 0;
-            vv[i].active = 0;
         }
     tk[t].nstack = 0;
     used_m[0][t] = used_m[1][t] = used_lr[0][t] = used_lr[1][t] = 0;
@@ -1355,11 +1434,36 @@ const float *syn_track(int t, int side)
     return side ? trk_r[t] : trk_l[t];
 }
 
-void syn_set_insert(int t, syn_insert_fn fn)
+/* (0.5) a track with the QUICK MIXER's GATE, AUTOPAN or CRUSH held into the mix (syn_mix_repack; in flash: only while
+ * one is held) */
+static void pfx_mix(int t, float *l, float *r, float *rev, float *dly, float rs, float ds, float rb0, float rb1,
+                    float db0, float db1)
 {
-    if (t >= 1 && t < SYN_TRACKS) {
-        trk_insert[t] = fn;
-        trk_idle[t] = 0;
+    const float *tl = trk_l[t], *tr = trk_r[t], *ts = trk_send[t];
+    const float rtop = (mix[t].rs > PF_SEND_TOP ? mix[t].rs : PF_SEND_TOP) * (1.f/36000.f) - rs;
+    const float dtop = (mix[t].ds > PF_SEND_TOP ? mix[t].ds : PF_SEND_TOP) * (1.f/36000.f) - ds;
+    const float st = 1.0f / (float)SYN_CTL, crush = (pfx[t] & SFX_CRUSH) ? 48.0f : 0.0f;
+    float hl = 0.0f, hr = 0.0f, hs = 0.0f;
+    int k;
+    for (k = 0; k < SYN_CTL; k++) {
+        const float f = (float)k * st, g = pg[t][0] + (pg[t][1] - pg[t][0]) * f;
+        const float gl = g * (ppl[t][0] + (ppl[t][1] - ppl[t][0]) * f);
+        const float gr = g * (ppr[t][0] + (ppr[t][1] - ppr[t][0]) * f);
+        const float rb = rb0 + (rb1 - rb0) * f, db = db0 + (db1 - db0) * f;
+        if (!crush || !(k & 3)) {         /* CRUSH: a quarter of the rate, 48 steps a unit */
+            hl = tl[k];
+            hr = tr[k];
+            hs = ts[k];
+            if (crush) {
+                hl = (float)(int32_t)(hl * crush) * (1.0f / 48.0f);
+                hr = (float)(int32_t)(hr * crush) * (1.0f / 48.0f);
+                hs = (float)(int32_t)(hs * (crush / 36000.0f)) * (36000.0f / 48.0f);
+            }
+        }
+        l[k] += hl * gl;
+        r[k] += hr * gr;
+        rev[k] += hs * g * (rs + rtop * rb);
+        dly[k] += hs * g * (ds + dtop * db);
     }
 }
 
@@ -1370,26 +1474,55 @@ GM_RAM void syn_mix_repack(float *l, float *r, float *rev, float *dly)
     int k, t;
     for (k = 0; k < SYN_CTL; k++)
         l[k] = r[k] = rev[k] = dly[k] = 0.0f;
-    for (t = 1; t < SYN_TRACKS; t++)
+    for (t = 1; t < SYN_TRACKS; t++) {
+        /* a held VERB SPLASH / DELAY THROW (syn_perform): the send raised toward PF_SEND_TOP by the boost, ramped a
+         * sample at a time; let go, back to the track's own (as it is now) */
+        const float rb0 = mix[t].rb, db0 = mix[t].db;
+        float rb1 = rb0, db1 = db0;
+        if (rb1 != mix[t].rb_to)
+            rb1 = mix[t].rb_to > rb1 ? (rb1 + PF_SEND_STEP < mix[t].rb_to ? rb1 + PF_SEND_STEP : mix[t].rb_to)
+                                     : (rb1 - PF_SEND_STEP > mix[t].rb_to ? rb1 - PF_SEND_STEP : mix[t].rb_to);
+        if (db1 != mix[t].db_to)
+            db1 = mix[t].db_to > db1 ? (db1 + PF_SEND_STEP < mix[t].db_to ? db1 + PF_SEND_STEP : mix[t].db_to)
+                                     : (db1 - PF_SEND_STEP > mix[t].db_to ? db1 - PF_SEND_STEP : mix[t].db_to);
+        mix[t].rb = rb1;
+        mix[t].db = db1;
         if (trk_used >> t & 1u) {
             const float rs = mix[t].rs * (1.f/36000.f), ds = mix[t].ds * (1.f/36000.f);
             const float *tl = trk_l[t], *tr = trk_r[t], *ts = trk_send[t];
-            for (k = 0; k < SYN_CTL; k++) {
-                l[k] += tl[k];
-                r[k] += tr[k];
-                rev[k] += ts[k] * rs;
-                dly[k] += ts[k] * ds;
+            if (pfx[t] & (SFX_GATE16 | SFX_GATE8T | SFX_PAN | SFX_CRUSH)) {   /* (0.5) the QUICK MIXER's FX (syn_fx) */
+                GM_FAR(pfx_mix)(t, l, r, rev, dly, rs, ds, rb0, rb1, db0, db1);
+            } else if (rb0 == 0.0f && rb1 == 0.0f && db0 == 0.0f && db1 == 0.0f) {   /* (no move: as it always was) */
+                for (k = 0; k < SYN_CTL; k++) {
+                    l[k] += tl[k];
+                    r[k] += tr[k];
+                    rev[k] += ts[k] * rs;
+                    dly[k] += ts[k] * ds;
+                }
+            } else {
+                const float rtop = (mix[t].rs > PF_SEND_TOP ? mix[t].rs : PF_SEND_TOP) * (1.f/36000.f) - rs;
+                const float dtop = (mix[t].ds > PF_SEND_TOP ? mix[t].ds : PF_SEND_TOP) * (1.f/36000.f) - ds;
+                const float rstep = (rb1 - rb0) * (1.f / (float)SYN_CTL), dstep = (db1 - db0) * (1.f / (float)SYN_CTL);
+                float rb = rb0, db = db0;
+                for (k = 0; k < SYN_CTL; k++) {
+                    rb += rstep;
+                    db += dstep;
+                    l[k] += tl[k];
+                    r[k] += tr[k];
+                    rev[k] += ts[k] * (rs + rtop * rb);
+                    dly[k] += ts[k] * (ds + dtop * db);
+                }
             }
         }
+    }
 }
 
 /* The tracks' voices (the halves' sums: centred voices in acc_m, unison voices off the centre in acc_l / acc_r) into
- * each track's block, through its insert, its pan and its sends' feed, then the mix. A track with no voice this block
- * and no insert is left out; so is one whose insert said it sleeps on silence (trk_idle). The usual track has only
- * centred voices: one sum and one conversion a sample, its peak taken as a whole number and scaled once (the same
- * value: scaling by a gain that is not negative keeps the order). The same samples as the loop this replaced.
- * A track at a time (syn_mix_track), so the tracks can be shared between the two cores: each track's buffers, its
- * insert's state and its meters are its own; syn_mix_end then makes the mix of them */
+ * each track's block, through its pan and its sends' feed, then the mix. A track with no voice this block is left
+ * out. The usual track has only centred voices: one sum and one conversion a sample, its peak taken as a whole number
+ * and scaled once (the same value: scaling by a gain that is not negative keeps the order).
+ * A track at a time (syn_mix_track), so the tracks can be shared between the two cores: each track's buffers and its
+ * meters are its own; syn_mix_end then makes the mix of them */
 GM_RAM void syn_mix_track(int t)
 {
     static const int32_t NONE[SYN_CTL];
@@ -1398,33 +1531,25 @@ GM_RAM void syn_mix_track(int t)
     trk_on[t] = 0;
     do {
         const int m0 = used_m[0][t], m1 = used_m[1][t], s0 = used_lr[0][t], s1 = used_lr[1][t];
-        const syn_insert_fn fn = trk_insert[t];
         const float pl = mix[t].pl * g, pr = mix[t].pr * g;
         const int32_t *a0 = m0 ? acc_m[0][t] : NONE, *a1 = m1 ? acc_m[1][t] : NONE;
         float *tl = trk_l[t], *tr = trk_r[t], *ts = trk_send[t];
         float pk = trk_pk[t];
-        if (m0 | m1 | s0 | s1)
-            trk_idle[t] = 0;
-        else if (!fn || trk_idle[t])
+        if (!(m0 | m1 | s0 | s1))
             continue;
         trk_on[t] = 1;
         if (s0 | s1) {                    /* unison voices off the centre too */
             const int32_t *l0 = s0 ? acc_l[0][t] : NONE, *l1 = s1 ? acc_l[1][t] : NONE;
             const int32_t *r0 = s0 ? acc_r[0][t] : NONE, *r1 = s1 ? acc_r[1][t] : NONE;
-            const float gl = fn ? g : pl, gr = fn ? g : pr;
             for (k = 0; k < SYN_CTL; k++) {
                 float m = (float)(a0[k] + a1[k]);
                 float ul = (float)(l0[k] + l1[k]);
                 float ur = (float)(r0[k] + r1[k]);
-                tl[k] = (m + ul) * gl;
-                tr[k] = (m + ur) * gr;
-                if (!fn)
-                    ts[k] = m + 0.5f * (ul + ur);
+                tl[k] = (m + ul) * pl;
+                tr[k] = (m + ur) * pr;
+                ts[k] = m + 0.5f * (ul + ur);
             }
-        } else if (fn) {                  /* centred voices into an insert: one signal, both sides */
-            for (k = 0; k < SYN_CTL; k++)
-                tl[k] = tr[k] = (float)(a0[k] + a1[k]) * g;
-        } else {                          /* centred voices, no insert: panned, the sends' feed, the peak */
+        } else {                          /* centered voices: pan, sends and peak */
             int32_t top = 0;
             for (k = 0; k < SYN_CTL; k++) {
                 int32_t v = a0[k] + a1[k];
@@ -1443,19 +1568,6 @@ GM_RAM void syn_mix_track(int t)
             }
             trk_pk[t] = pk;
             continue;
-        }
-        if (fn) {
-            const float gl = mix[t].pl, gr = mix[t].pr;
-            if (fn(t, tl, tr, SYN_CTL) && !(m0 | m1 | s0 | s1)) {   /* asleep on silence: left out from here */
-                trk_idle[t] = 1;
-                trk_on[t] = 0;
-                continue;
-            }
-            for (k = 0; k < SYN_CTL; k++) {
-                ts[k] = (tl[k] + tr[k]) * (0.5f * 36000.f);
-                tl[k] *= gl;
-                tr[k] *= gr;
-            }
         }
         for (k = 0; k < SYN_CTL; k++) {
             float a = tl[k], b = tr[k];
